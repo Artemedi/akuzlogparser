@@ -1,0 +1,72 @@
+name: Offline evidence controls
+on:
+  push:
+    branches: [research/portfolio-20261214]
+    paths: [.github/workflows/research-bounds-15b.yml]
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d6061aa83cdeadc22e30cfaee36aea94ac131bb2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /akuz_log_parser.py
+      - name: Qualify and compare isolated reports
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = d6061aa83cdeadc22e30cfaee36aea94ac131bb2
+          test -z "$(git status --porcelain)"
+          hub=$(mktemp -d)
+          git init -q "$hub"
+          git -C "$hub" fetch --no-tags --depth=1 https://github.com/Artemedi/research-hub.git c505db0c7f2b1cdd1d1ebbb7649a3a3f3368c8e3
+          test "$(git -C "$hub" rev-parse FETCH_HEAD)" = c505db0c7f2b1cdd1d1ebbb7649a3a3f3368c8e3
+          git -C "$hub" archive FETCH_HEAD scripts/qualify-research-runner.sh | tar -x -C "$hub"
+          bash "$hub/scripts/qualify-research-runner.sh"
+          podman pull docker.io/library/python:3.12-slim
+          image=$(podman image inspect --format '{{.Id}}' docker.io/library/python:3.12-slim)
+          echo "IMAGE $image"
+          podman run --rm --pull=never --network=none --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges --pids-limit=96 --memory=768m --cpus=1 --timeout=150 \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777 -w /tmp -e HOME=/tmp \
+            -v "$PWD/akuz_log_parser.py:/module.py:ro" -i "$image" python3 -IB - <<'PY'
+          # Observability: repeated ID, two possible records and bounded clock error.
+          # A: unique candidate at midpoint. B: accept only if one is always inside
+          # and all others always outside, deny if both always out, else abstain.
+          # Independent oracle enumerates all discrete integer offsets in the bound.
+          import runpy,itertools
+          from collections import Counter
+          from pathlib import Path
+          p=Path('fixture')
+          p.write_text('00:00:20.000,api,r,u: observed')
+          e,=runpy.run_path('/module.py')['event_stream'](p,Counter())
+          assert (e['request_id'],e['component'])==('r','api')
+          t=int(e['time'][6:8])
+          for radius in [0,1,2,3]:
+              errors=[0,0]
+              totals=Counter()
+              for offsets in itertools.product(range(-6,7),repeat=2):
+                  times=[t+v for v in offsets]
+                  def decide(clock):
+                      possible=[k for k,value in enumerate(times) if abs(value-clock)<=2]
+                      if len(possible)>1:return 'unknown'
+                      return str(possible[0]) if possible else 'none'
+                  labels={decide(clock) for clock in range(t-radius,t+radius+1)}
+                  expected=next(iter(labels)) if len(labels)==1 else 'unknown'
+                  totals[expected]+=1
+                  possible=[k for k,v in enumerate(times) if abs(v-t)<=radius+2]
+                  robust='unknown'
+                  if not possible:robust='none'
+                  elif len(possible)==1 and abs(times[possible[0]]-t)+radius<=2:robust=str(possible[0])
+                  errors[0]+=decide(t)!=expected
+                  errors[1]+=robust!=expected
+              print('EVIDENCE BOUNDS radius',radius,'n=169 errors',errors,'unknown',totals['unknown'])
+              assert errors[1]==0 and (errors[0]==0)==(radius==0)
+              assert totals['0']==totals['1']
+          PY
