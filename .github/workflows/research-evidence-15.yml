@@ -1,0 +1,89 @@
+name: Offline evidence controls
+on:
+  push:
+    branches: [research/portfolio-20261214]
+    paths: [.github/workflows/research-evidence-15.yml]
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d6061aa83cdeadc22e30cfaee36aea94ac131bb2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /akuz_log_parser.py
+      - name: Qualify and compare isolated reports
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = d6061aa83cdeadc22e30cfaee36aea94ac131bb2
+          test -z "$(git status --porcelain)"
+          hub=$(mktemp -d)
+          git init -q "$hub"
+          git -C "$hub" fetch --no-tags --depth=1 https://github.com/Artemedi/research-hub.git 4ed6458641a5888e342dba74b55a0b17f573b3db
+          test "$(git -C "$hub" rev-parse FETCH_HEAD)" = 4ed6458641a5888e342dba74b55a0b17f573b3db
+          git -C "$hub" archive FETCH_HEAD scripts/qualify-research-runner.sh | tar -x -C "$hub"
+          bash "$hub/scripts/qualify-research-runner.sh"
+          podman pull docker.io/library/python:3.12-slim
+          image=$(podman image inspect --format '{{.Id}}' docker.io/library/python:3.12-slim)
+          echo "IMAGE $image"
+          podman run --rm --pull=never --network=none --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges --pids-limit=96 --memory=768m --cpus=1 --timeout=150 \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777 -w /tmp -e HOME=/tmp \
+            -v "$PWD/akuz_log_parser.py:/parser.py:ro" -i "$image" python3 -IB - > "$hub/chart.json" <<'PY'
+          # Require every continuation lookup to recover the generated event, including boundary cuts.
+          # Compare physical lines vs parser ranges. Require exact ms by construction across both formats.
+          import runpy, json, sys, math
+          from collections import Counter
+          from pathlib import Path
+          api=runpy.run_path('/parser.py')
+          path=Path('fixture')
+          expected=[[900-k,10+3*k] for k in range(12)]
+          for sep in ('\n','\r\n'):
+              rows=[]
+              for k,pair in enumerate(expected):
+                  rows.extend([f"00:00:{k:02}.000,c,r,u: за 2 ms\nобщее время: 00:00:00.{pair[0]:03}",
+                               f"user 'u' 00:00:{k:02}.000: текст\nза {pair[1]} ms"])
+              path.write_bytes(sep.join(rows).replace('\n',sep).encode() if sep=='\n' else sep.join(r.replace('\n',sep) for r in rows).encode())
+              events=list(api['event_stream'](path,Counter()))
+              assert len(events)==24
+              physical=path.read_text().splitlines()
+              for i,e in enumerate(events):
+                  assert (e['start_line'],e['end_line'],e['raw'])==(2*i+1,2*i+2,rows[i])
+                  assert physical[2*i+1]!=rows[i]
+              print('EVIDENCE EVENTS',len(sep),'line_misses=24 range_misses=0',file=sys.stderr)
+              ms=[api['extract_duration'](e['message'])[0] for e in events]
+              assert all(math.isclose(a,b,abs_tol=1e-9) for a,b in zip(ms,sum(expected,[])))
+          assert api['extract_duration']('за 10') is None and api['extract_duration']('за 0 ms')[0]==0
+          print(json.dumps(list(zip(ms[::2],ms[1::2]))))
+          PY
+          curl -fsSL https://raw.githubusercontent.com/ahmadawais/chartli/3b39b97aeb564646437b2b7501b60541994d7575/src/utils/normalize.ts -o "$hub/normalize.ts"
+          echo "98adfcf1ebb0aa7793c194b1eb5e8e484004c52288fad0a692bee6c21503a438  $hub/normalize.ts" | sha256sum -c -
+          podman pull docker.io/library/node:24.11.1-bookworm
+          image=$(podman image inspect --format '{{.Id}}' docker.io/library/node:24.11.1-bookworm)
+          echo "IMAGE $image"
+          podman run --rm --pull=never --network=none --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges --pids-limit=96 --memory=768m --cpus=1 --timeout=150 \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777 -w /tmp -e HOME=/tmp \
+            -v "$hub/chart.json:/chart.json:ro" -v "$hub/normalize.ts:/normalize.ts:ro" -i "$image" node --input-type=module - <<'JS'
+          // Require preservation of slow > fast. Fallback on missing, nonfinite or irregular samples.
+          import {normalizeData} from '/normalize.ts'
+          import assert from 'node:assert/strict'
+          import {readFileSync} from 'node:fs'
+          const rows=JSON.parse(readFileSync('/chart.json','utf8'))
+          const valid=(r,t)=>r.length===t.length&&r.every((a,i)=>a.length===2&&a.every(v=>Number.isFinite(v)&&v>=0)&&Number.isFinite(t[i])&&(!i||t[i]-t[i-1]===1))
+          const t=rows.map((_,i)=>i)
+          assert.ok(valid(rows,t)&&valid([[0,0]],[0]))
+          for(const bad of [NaN,Infinity,null,-1]) assert.ok(!valid([[bad,0]],[0]))
+          assert.ok(!valid(rows,t.slice(1))&&!valid(rows,t.with(3,5)))
+          const result=normalizeData(rows)
+          assert.deepEqual(result.raw,rows)
+          const errors=[result.data,rows.map(r=>r.map(v=>v/1000))].map(points=>points.filter(([a,b])=>a<=b).length)
+          console.log('EVIDENCE MS pairs=12 order_errors',errors,'reject=6')
+          assert.equal(errors[1],0)
+          JS
