@@ -1,0 +1,70 @@
+name: Offline evidence controls
+on:
+  push:
+    branches: [research/portfolio-20261214]
+    paths: [.github/workflows/research-ambiguity-15b.yml]
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d6061aa83cdeadc22e30cfaee36aea94ac131bb2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /akuz_log_parser.py
+      - name: Qualify and compare isolated reports
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = d6061aa83cdeadc22e30cfaee36aea94ac131bb2
+          test -z "$(git status --porcelain)"
+          hub=$(mktemp -d)
+          git init -q "$hub"
+          git -C "$hub" fetch --no-tags --depth=1 https://github.com/Artemedi/research-hub.git c505db0c7f2b1cdd1d1ebbb7649a3a3f3368c8e3
+          test "$(git -C "$hub" rev-parse FETCH_HEAD)" = c505db0c7f2b1cdd1d1ebbb7649a3a3f3368c8e3
+          git -C "$hub" archive FETCH_HEAD scripts/qualify-research-runner.sh | tar -x -C "$hub"
+          bash "$hub/scripts/qualify-research-runner.sh"
+          podman pull docker.io/library/python:3.12-slim
+          image=$(podman image inspect --format '{{.Id}}' docker.io/library/python:3.12-slim)
+          echo "IMAGE $image"
+          podman run --rm --pull=never --network=none --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges --pids-limit=96 --memory=768m --cpus=1 --timeout=150 \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777 -w /tmp -e HOME=/tmp \
+            -v "$PWD/akuz_log_parser.py:/module.py:ro" -i "$image" python3 -IB - <<'PY'
+          # Observability identifiability: construct pairs of worlds with identical
+          # request, component, recorded clock and evidence but different emitter.
+          # Require abstention on missing provenance. Compare prior +/-2 sec baseline
+          # vs explicit host + synchronized clock, without using verdict labels.
+          import runpy
+          from pathlib import Path
+          from collections import Counter
+          parse=runpy.run_path('/module.py')['event_stream']
+          for offset in (0,1,2):
+              errors=[0,0]
+              abstain=0
+              for i in range(24):
+                  p=Path('fixture')
+                  p.write_text(f'00:00:10.000,api,r{i},u: observed')
+                  e,=parse(p,Counter())
+                  stamp=int(e['time'][6:8])
+                  record=('api','r'+str(i),10+offset,'alpha')
+                  decisions=[]
+                  for host,skew,truth in [('alpha',0,True),('beta',0,False),('alpha',-3,False)]:
+                      weak=(e['component'],e['request_id'])==record[:2] and abs(record[2]-stamp)<=2
+                      def join(provenance):
+                          if provenance is None:return None
+                          node,correction=provenance
+                          return weak and node==record[3] and abs(record[2]-(stamp+correction))<=2
+                      errors[0]+=weak!=truth
+                      errors[1]+=join((host,skew))!=truth
+                      abstain+=join(None) is None
+                      decisions.append(weak)
+                  assert len(set(decisions))==1
+              print('EVIDENCE AMBIGUITY offset',offset,'n=72 errors',errors,'unknown',abstain)
+              assert errors==[48,0] and abstain==72
+          PY
