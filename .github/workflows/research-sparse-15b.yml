@@ -1,0 +1,131 @@
+name: Offline evidence controls
+on:
+  push:
+    branches: [research/portfolio-20261214]
+    paths: [.github/workflows/research-sparse-15b.yml]
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d6061aa83cdeadc22e30cfaee36aea94ac131bb2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /akuz_log_parser.py
+      - name: Qualify and compare isolated reports
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = d6061aa83cdeadc22e30cfaee36aea94ac131bb2
+          test -z "$(git status --porcelain)"
+          hub=$(mktemp -d)
+          git init -q "$hub"
+          git -C "$hub" fetch --no-tags --depth=1 https://github.com/Artemedi/research-hub.git b93425f48b6c55f6cd6454e98671c341235d0502
+          test "$(git -C "$hub" rev-parse FETCH_HEAD)" = b93425f48b6c55f6cd6454e98671c341235d0502
+          git -C "$hub" archive FETCH_HEAD scripts/qualify-research-runner.sh | tar -x -C "$hub"
+          bash "$hub/scripts/qualify-research-runner.sh"
+          podman pull docker.io/library/python:3.12-slim
+          image=$(podman image inspect --format '{{.Id}}' docker.io/library/python:3.12-slim)
+          echo "IMAGE $image"
+          podman run --rm --pull=never --network=none --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges --pids-limit=96 --memory=768m --cpus=1 --timeout=150 \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777 -w /tmp -e HOME=/tmp \
+            -v "$PWD/akuz_log_parser.py:/module.py:ro" -i "$image" python3 -IB - > "$hub/event.txt" <<'PY'
+          # Verify one synthetic multiline event without final newline. Compare byte slices
+          # from BigText and independent OS pread at 1/10/50 GiB. Reject shifted ranges.
+          import runpy,sys
+          from collections import Counter
+          from pathlib import Path
+          p=Path('fixture')
+          s='00:00:00.001,c,r,u: текст\r\nза 12 ms'
+          p.write_bytes(s.encode())
+          api=runpy.run_path('/module.py')
+          event,=api['event_stream'](p,Counter())
+          assert (event['start_line'],event['end_line'],event['raw'])==(1,2,s.replace('\r\n','\n'))
+          assert api['extract_duration'](event['message'])[0]==12
+          sys.stdout.buffer.write(p.read_bytes())
+          PY
+          repo=$(mktemp -d)
+          lab=$(mktemp -d)
+          build=$(mktemp -d)
+          git init -q "$repo"
+          git -C "$repo" fetch --no-tags --depth=1 https://github.com/erkinbek/bigtext.git afd30a7f8fd2e593bbd074981e46c8034dd0a2d2
+          git -C "$repo" archive FETCH_HEAD src/file.rs src/jobs.rs | tar -x -C "$lab"
+          echo "981e63427429084eeba70cc758e589edeb1b0321bca0c4603fff09d314e2c470  $lab/src/file.rs" | sha256sum -c -
+          echo "ce99cf17ea8571143a7500af4f86d326fd3ee09271c7d57a6763120726b5417c  $lab/src/jobs.rs" | sha256sum -c -
+          cp "$hub/event.txt" "$lab/src/event.txt"
+          cat > "$lab/src/main.rs" <<'RS'
+          // Test author read paths against independent pread and parser-confirmed
+          // event bytes. Sparse positions stress addressing, never claim scan speed.
+          mod file;
+          mod jobs;
+          use file::{OpenMode, Source};
+          use std::fs::File;
+          use std::os::unix::fs::{FileExt,MetadataExt};
+          use std::path::Path;
+          fn main()->std::io::Result<()> {
+              let source_bytes=include_bytes!("event.txt");
+              let path=Path::new("/data/sparse.log");
+              let n=source_bytes.len() as u64;
+              let split=source_bytes.iter().position(|v|*v>=128).unwrap() as u64+1;
+              for gb in [1u64,10,50] {
+                  let len=gb<<30;
+                  let f=File::create(path)?;
+                  f.set_len(len)?;
+                  let mut offsets=vec![0,65536-split,(1<<28)-split,len-n];
+                  if gb>1 {offsets.push((1u64<<32)-split);}
+                  for &pos in &offsets {f.write_all_at(source_bytes,pos)?;}
+                  assert!(f.metadata()?.blocks()*512<1024*1024);
+                  drop(f);
+                  let reference=File::open(path)?;
+                  for mode in [OpenMode::Auto,OpenMode::Chunked] {
+                      let input=Source::open(path,mode)?;
+                      assert_eq!(input.len(),len);
+                      for &pos in &offsets {
+                          let mut expected=vec![0;n as usize];
+                          reference.read_exact_at(&mut expected,pos)?;
+                          assert_eq!(&expected[..],source_bytes);
+                          assert_eq!(&*input.read(pos..pos+n)?,source_bytes);
+                          let mut buf=vec![0;n as usize];
+                          input.read_into(pos,&mut buf)?;
+                          assert_eq!(buf,expected);
+                          assert_ne!(&*input.read(pos+1..pos+n+1)?,source_bytes);
+                      }
+                      assert!(input.read(len..len+1)?.is_empty());
+                      assert!(!input.has_io_error());
+                      println!("EVIDENCE EVENT_GIB {} {} offsets={} errors=0",gb,input.kind_name(),offsets.len());
+                  }
+              }
+              Ok(())
+          }
+          RS
+          cat > "$build/Cargo.toml" <<'MANIFEST'
+          [package]
+          name = "sparse-check"
+          version = "0.1.0"
+          edition = "2021"
+          [dependencies]
+          libc = "=0.2.191"
+          memmap2 = "=0.9.12"
+          MANIFEST
+          cat > "$build/Containerfile" <<'BUILD'
+          FROM docker.io/library/rust:1-slim-bookworm
+          WORKDIR /lab
+          COPY Cargo.toml .
+          RUN mkdir src && touch src/main.rs && cargo fetch && \
+              grep -q 65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a Cargo.lock && \
+              grep -q 6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157 Cargo.lock
+          BUILD
+          podman build -t localhost/sparse-test "$build"
+          image=$(podman image inspect --format '{{.Id}}' localhost/sparse-test)
+          echo "IMAGE $image"
+          podman run --rm --pull=never --network=none --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges --pids-limit=96 --memory=1g --cpus=2 --timeout=150 \
+            --tmpfs /tmp:rw,nosuid,nodev,noexec,size=256m --tmpfs /tmp/target:rw,nosuid,nodev,size=128m,exec --tmpfs /data:rw,nosuid,nodev,noexec,size=32m \
+            -v "$lab/src:/lab/src:ro" -e CARGO_TARGET_DIR=/tmp/target "$image" \
+            sh -ec 'cp -r "$CARGO_HOME/registry" /tmp/registry; CARGO_HOME=/tmp cargo run --frozen'
