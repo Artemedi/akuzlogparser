@@ -1,0 +1,65 @@
+name: Offline evidence controls
+on:
+  push:
+    branches: [research/portfolio-20261214]
+    paths: [.github/workflows/research-scope-15b.yml]
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d6061aa83cdeadc22e30cfaee36aea94ac131bb2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /akuz_log_parser.py
+      - name: Qualify and compare isolated reports
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = d6061aa83cdeadc22e30cfaee36aea94ac131bb2
+          test -z "$(git status --porcelain)"
+          hub=$(mktemp -d)
+          git init -q "$hub"
+          git -C "$hub" fetch --no-tags --depth=1 https://github.com/Artemedi/research-hub.git e1347acac369101d67b208eed914604bb8ee199a
+          test "$(git -C "$hub" rev-parse FETCH_HEAD)" = e1347acac369101d67b208eed914604bb8ee199a
+          git -C "$hub" archive FETCH_HEAD scripts/qualify-research-runner.sh | tar -x -C "$hub"
+          bash "$hub/scripts/qualify-research-runner.sh"
+          podman pull docker.io/library/python:3.12-slim
+          image=$(podman image inspect --format '{{.Id}}' docker.io/library/python:3.12-slim)
+          echo "IMAGE $image"
+          podman run --rm --pull=never --network=none --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges --pids-limit=96 --memory=768m --cpus=1 --timeout=150 \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777 -w /tmp -e HOME=/tmp \
+            -v "$PWD/akuz_log_parser.py:/module.py:ro" -i "$image" python3 -IB - <<'PY'
+          # Observability: can a parsed request join a unique scoped lock event?
+          # Compare request alone, request+component and absolute time within 2 seconds.
+          # Positive cases at midnight and +2s, negative controls wrong component,
+          # duplicate candidate, previous day, stale, absent, blank ID. No causal inference.
+          from pathlib import Path
+          from collections import Counter
+          import runpy
+          parse=runpy.run_path('/module.py')['event_stream']
+          for sep in ['\n','\r\n']:
+              errors=[0]*3
+              for i in range(96):
+                  g=i%8
+                  ident='' if g==7 else 'r'
+                  p=Path('fixture')
+                  p.write_bytes(sep.join(['23:59:59.000,api,r,u: start',f'00:00:01.000,api,{ident},u: end','continuation']).encode())
+                  a,b=parse(p,Counter())
+                  stamp=b['day_offset']*86400+int(b['time'][6:8])
+                  assert stamp==86401
+                  row=(ident,'other' if g==2 else 'api',{1:86399,4:1,5:86398}.get(g,86401))
+                  evidence=[row]*({3:2,6:0}.get(g,1))
+                  expected=g in (0,1)
+                  for j in range(3):
+                      matches=[t for r,c,t in evidence if r==b['request_id'] and (j<1 or c==b['component']) and (j<2 or (bool(r) and abs(t-stamp)<=2))]
+                      errors[j]+=(len(matches)==1)!=expected
+              print('EVIDENCE JOIN sep',len(sep),'n=96 errors',errors)
+              assert errors==[48,36,0]
+          PY
