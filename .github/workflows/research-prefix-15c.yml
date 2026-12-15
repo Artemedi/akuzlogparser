@@ -1,0 +1,86 @@
+name: Offline evidence controls
+on:
+  push:
+    branches: [research/portfolio-20261214]
+    paths: [.github/workflows/research-prefix-15c.yml]
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d6061aa83cdeadc22e30cfaee36aea94ac131bb2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /akuz_log_parser.py
+      - name: Qualify and compare isolated reports
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = d6061aa83cdeadc22e30cfaee36aea94ac131bb2
+          test -z "$(git status --porcelain)"
+          hub=$(mktemp -d)
+          git init -q "$hub"
+          git -C "$hub" fetch --no-tags --depth=1 https://github.com/Artemedi/research-hub.git 57bd075b6ecc2f8ee724d39009878d7b4a76d669
+          test "$(git -C "$hub" rev-parse FETCH_HEAD)" = 57bd075b6ecc2f8ee724d39009878d7b4a76d669
+          git -C "$hub" archive FETCH_HEAD scripts/qualify-research-runner.sh | tar -x -C "$hub"
+          bash "$hub/scripts/qualify-research-runner.sh"
+          podman pull docker.io/library/python:3.12-slim
+          image=$(podman image inspect --format '{{.Id}}' docker.io/library/python:3.12-slim)
+          echo "IMAGE $image"
+          podman run --rm --pull=never --network=none --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges --pids-limit=96 --memory=768m --cpus=1 --timeout=150 \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777 -w /tmp -e HOME=/tmp \
+            -v "$PWD/akuz_log_parser.py:/module.py:ro" -i "$image" python3 -IB - > "$hub/chart.json" <<'PY'
+          # Parse paired synthetic durations using the native helper. Truth from integer ms.
+          import runpy,json
+          extract=runpy.run_path('/module.py')['extract_duration']
+          rows=[]
+          for k in range(50):
+              v=100*k
+              first=extract(f'общее время: 00:00:{v//1000:02}.{v%1000:03}')[0]
+              second=extract(f'за {k+1} ms')[0]
+              assert abs(first-v)<1e-8 and second==k+1
+              rows.append([first,second])
+          print(json.dumps(rows))
+          PY
+          curl -fsSL https://raw.githubusercontent.com/ahmadawais/chartli/3b39b97aeb564646437b2b7501b60541994d7575/src/utils/normalize.ts -o "$hub/normalize.ts"
+          echo "98adfcf1ebb0aa7793c194b1eb5e8e484004c52288fad0a692bee6c21503a438  $hub/normalize.ts" | sha256sum -c -
+          podman pull docker.io/library/node:24.11.1-bookworm
+          image=$(podman image inspect --format '{{.Id}}' docker.io/library/node:24.11.1-bookworm)
+          echo "IMAGE $image"
+          podman run --rm --pull=never --network=none --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges --pids-limit=96 --memory=768m --cpus=1 --timeout=150 \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777 -w /tmp -e HOME=/tmp \
+            -v "$hub/chart.json:/chart.json:ro" -v "$hub/normalize.ts:/normalize.ts:ro" -i "$image" node --input-type=module - <<'JS'
+          // Compare prefix stability, one shared fixed 5000ms range vs independently
+          // renormalized histories. Require exact recovery within 1e-8 ms, and fallback
+          // on overflow. Exclude all artificial anchors from the returned rows.
+          import {normalizeData} from '/normalize.ts'
+          import assert from 'node:assert/strict'
+          import {readFileSync} from 'node:fs'
+          const rows=JSON.parse(readFileSync('/chart.json','utf8'))
+          const fixed=r=>{
+            if(!r.every(p=>p.length===2&&p.every(x=>Number.isFinite(x)&&x>=0&&x<=5000)))return null
+            return normalizeData([[0,0],...r,[5000,5000]]).data.slice(1,-1)
+          }
+          assert.equal(fixed([...rows,[5001,0]]),null)
+          const changes=[0,0]
+          for(let k=2;k<rows.length;k++){
+            const prior=rows.slice(0,k),after=rows.slice(0,k+1)
+            for(const [j,method] of [r=>normalizeData(r).data,fixed].entries()){
+              const left=method(prior),right=method(after)
+              changes[j]+=Number(left.some((p,i)=>p.some((x,c)=>Math.abs(x-right[i][c])>1e-10)))
+              if(j===1){
+                assert.equal(right.length,k+1)
+                right.forEach((p,i)=>p.forEach((x,c)=>assert.ok(Math.abs(5000*x-after[i][c])<1e-8)))
+              }
+            }
+          }
+          console.log('EVIDENCE PREFIX comparisons',rows.length-2,'changes',changes)
+          assert.deepEqual(changes,[rows.length-2,0])
+          JS
