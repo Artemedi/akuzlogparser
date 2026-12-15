@@ -1,0 +1,63 @@
+name: Offline evidence controls
+on:
+  push:
+    branches: [research/portfolio-20261214]
+    paths: [.github/workflows/research-clock-15b.yml]
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d6061aa83cdeadc22e30cfaee36aea94ac131bb2
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /akuz_log_parser.py
+      - name: Qualify and compare isolated reports
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = d6061aa83cdeadc22e30cfaee36aea94ac131bb2
+          test -z "$(git status --porcelain)"
+          hub=$(mktemp -d)
+          git init -q "$hub"
+          git -C "$hub" fetch --no-tags --depth=1 https://github.com/Artemedi/research-hub.git c505db0c7f2b1cdd1d1ebbb7649a3a3f3368c8e3
+          test "$(git -C "$hub" rev-parse FETCH_HEAD)" = c505db0c7f2b1cdd1d1ebbb7649a3a3f3368c8e3
+          git -C "$hub" archive FETCH_HEAD scripts/qualify-research-runner.sh | tar -x -C "$hub"
+          bash "$hub/scripts/qualify-research-runner.sh"
+          podman pull docker.io/library/python:3.12-slim
+          image=$(podman image inspect --format '{{.Id}}' docker.io/library/python:3.12-slim)
+          echo "IMAGE $image"
+          podman run --rm --pull=never --network=none --read-only --cap-drop=ALL \
+            --security-opt=no-new-privileges --pids-limit=96 --memory=768m --cpus=1 --timeout=150 \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777 -w /tmp -e HOME=/tmp \
+            -v "$PWD/akuz_log_parser.py:/module.py:ro" -i "$image" python3 -IB - <<'PY'
+          # RED/GREEN extension: generate true lags first and then distort logger clock.
+          # Frozen correct lags {-2,-1,0,1,2}; require exact same-host matching.
+          # Compare previous raw gate PLUS adjusted gate vs adjustment before any cut.
+          import runpy
+          from pathlib import Path
+          from collections import Counter
+          import itertools
+          parse=runpy.run_path('/module.py')['event_stream']
+          for reverse in (False,True):
+              totals=[0,0,0]
+              cases=list(itertools.product(range(-4,5),[-3,0,3],['a','b']))
+              for lag,skew,host in (cases[::-1] if reverse else cases):
+                  p=Path('fixture')
+                  p.write_text(f'00:00:{20+skew:02}.000,api,r,u: observed')
+                  e,=parse(p,Counter())
+                  stamp=int(e['time'][6:8])
+                  capture=20+lag
+                  expected=host=='a' and lag in [-2,-1,0,1,2]
+                  raw=abs(capture-stamp)<=2
+                  fixed=host=='a' and abs(capture-(stamp-skew))<=2
+                  for j,value in enumerate([raw,raw and fixed,fixed]):
+                      totals[j]+=value!=expected
+              print('EVIDENCE CLOCK reverse',reverse,'n=54 errors',totals)
+              assert totals[1:]==[6,0]
+          PY
